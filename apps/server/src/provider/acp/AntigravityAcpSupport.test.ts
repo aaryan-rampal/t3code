@@ -6,20 +6,29 @@ import {
   type ChatAttachment,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as TestClock from "effect/testing/TestClock";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import {
+  ANTIGRAVITY_JEV_OPERATOR_ENV,
+  DEFAULT_ANTIGRAVITY_JEV_OPERATOR_PATH,
   applyAntigravityAcpModelSelection,
   antigravityClientInfo,
   antigravityPermissionDisposition,
   antigravitySessionMeta,
   antigravitySessionMode,
   buildAntigravityPrompt,
+  makeAntigravityAutoPermissionResolver,
+  resolveAntigravityJevOperatorCommand,
 } from "./AntigravityAcpSupport.ts";
 
 const modelConfig = {
@@ -750,6 +759,182 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         code: -32602,
         errorMessage: "Could not read attachment 'screen.png'.",
       });
+    }),
+  );
+});
+
+describe("makeAntigravityAutoPermissionResolver", () => {
+  it("resolves Jev operator command with env and VITEST safeguards", () => {
+    expect(resolveAntigravityJevOperatorCommand({ env: { VITEST: "true" } })).toBeUndefined();
+    expect(
+      resolveAntigravityJevOperatorCommand({
+        env: { [ANTIGRAVITY_JEV_OPERATOR_ENV]: "/custom/jev-operator" },
+      }),
+    ).toBe("/custom/jev-operator");
+    expect(
+      resolveAntigravityJevOperatorCommand({
+        env: { [ANTIGRAVITY_JEV_OPERATOR_ENV]: "off" },
+        fileExists: () => true,
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveAntigravityJevOperatorCommand({
+        env: {},
+        fileExists: (candidate) => candidate === DEFAULT_ANTIGRAVITY_JEV_OPERATOR_PATH,
+      }),
+    ).toBe(DEFAULT_ANTIGRAVITY_JEV_OPERATOR_PATH);
+  });
+
+  it.effect("outsources auto-mode ask requests to jev-operator and parses dispositions", () =>
+    Effect.gen(function* () {
+      const captured: Array<{ command: string; args: ReadonlyArray<unknown>; stdin: string }> = [];
+      let nextResponse = { exitCode: 0, stdout: JSON.stringify({ disposition: "allow" }) };
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            throw new Error("Unexpected pipeline command");
+          }
+          let stdinText = "";
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(999_999_998),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(nextResponse.exitCode)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.forEach((chunk: Uint8Array) =>
+              Effect.sync(() => {
+                stdinText += new TextDecoder().decode(chunk);
+              }),
+            ).pipe(
+              Sink.map(() => {
+                captured.push({
+                  command: command.command,
+                  args: command.args,
+                  stdin: stdinText,
+                });
+              }),
+            ),
+            stdout: Stream.make(new TextEncoder().encode(nextResponse.stdout)),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }),
+      );
+
+      const resolve = makeAntigravityAutoPermissionResolver({
+        spawner,
+        command: "/mock/jev-operator",
+      });
+      const request = {
+        sessionId: "session-1",
+        toolCall: {
+          toolCallId: "call-1",
+          title: "Run pytest",
+          kind: "execute",
+          rawInput: { CommandLine: "pytest -q" },
+        },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      } satisfies EffectAcpSchema.RequestPermissionRequest;
+
+      expect(
+        yield* resolve({
+          policy: {
+            runtimeMode: "auto",
+            cwd: "/workspace",
+            workspace: { extraRoots: ["/extra"] },
+          },
+          request,
+          lastUserInput: "Run pytest",
+        }),
+      ).toBe("allow");
+      expect(captured).toHaveLength(1);
+      expect(captured[0]?.args).toEqual(["--protocol", "t3-acp"]);
+      expect(JSON.parse(captured[0]?.stdin ?? "{}")).toMatchObject({
+        runtimeMode: "auto",
+        cwd: "/workspace",
+        workspacePaths: ["/extra"],
+        lastUserInput: "Run pytest",
+        toolCall: { toolCallId: "call-1", kind: "execute" },
+      });
+
+      // Fails closed to ask on error exit or invalid JSON.
+      nextResponse = { exitCode: 1, stdout: JSON.stringify({ disposition: "allow" }) };
+      expect(
+        yield* resolve({
+          policy: { runtimeMode: "auto", cwd: "/workspace" },
+          request,
+        }),
+      ).toBe("ask");
+
+      nextResponse = { exitCode: 0, stdout: "not json" };
+      expect(
+        yield* resolve({
+          policy: { runtimeMode: "auto", cwd: "/workspace" },
+          request,
+        }),
+      ).toBe("ask");
+
+      // Sandbox denials never call jev-operator.
+      const beforeSandboxCount = captured.length;
+      expect(
+        yield* resolve({
+          policy: {
+            runtimeMode: "auto",
+            cwd: "/workspace",
+            sandboxPolicy: { type: "readOnly" },
+          },
+          request: {
+            sessionId: "session-1",
+            toolCall: {
+              toolCallId: "call-2",
+              title: "Edit",
+              kind: "edit",
+              locations: [{ path: "/outside/file.ts" }],
+            },
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+          },
+        }),
+      ).toBe("deny");
+      expect(captured).toHaveLength(beforeSandboxCount);
+    }),
+  );
+
+  it.effect("falls back to ask when jev-operator times out", () =>
+    Effect.gen(function* () {
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(999_999_997),
+            exitCode: Effect.never,
+            isRunning: Effect.succeed(true),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.never,
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          }),
+        ),
+      );
+      const resolve = makeAntigravityAutoPermissionResolver({
+        spawner,
+        command: "/mock/jev-operator",
+        timeout: "2 seconds",
+      });
+      const fiber = yield* resolve({
+        policy: { runtimeMode: "auto", cwd: "/workspace" },
+        request: {
+          sessionId: "session-1",
+          toolCall: { toolCallId: "call-timeout", title: "Run cmd", kind: "execute" },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        },
+      }).pipe(Effect.forkChild);
+      yield* TestClock.adjust("3 seconds");
+      expect(yield* Fiber.join(fiber)).toBe("ask");
     }),
   );
 });

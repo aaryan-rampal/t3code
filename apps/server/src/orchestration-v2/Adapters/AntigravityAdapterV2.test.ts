@@ -31,8 +31,9 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -3114,5 +3115,206 @@ describe("AntigravityAdapterV2 update_steps checklist", () => {
         ["Create b.txt", "running"],
       ]);
     }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 auto-mode Jev permission outsourcing", () => {
+  it.effect("outsources auto-mode asks to jev-operator with the active turn user input", () =>
+    Effect.gen(function* () {
+      const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const crypto = yield* SecureRandom.SecureRandom;
+      const path = yield* Path.Path;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const capturedInputs: Array<Record<string, unknown>> = [];
+      let nextDisposition: "allow" | "ask" = "allow";
+
+      const wrappedSpawner = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command) && command.command === "/mock/jev-operator") {
+          let stdinText = "";
+          const chosen = nextDisposition;
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(999_999_996),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.forEach((chunk: Uint8Array) =>
+                Effect.sync(() => {
+                  stdinText += new TextDecoder().decode(chunk);
+                }),
+              ).pipe(
+                Sink.map(() => {
+                  capturedInputs.push(JSON.parse(stdinText) as Record<string, unknown>);
+                }),
+              ),
+              stdout: Stream.make(
+                new TextEncoder().encode(JSON.stringify({ disposition: chosen })),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          );
+        }
+        return realSpawner.spawn(command);
+      });
+
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+      const releasePrompt = yield* Deferred.make<void>();
+      const promptStarted = yield* Deferred.make<void>();
+      let promptCancelled = false;
+      const instanceId = ProviderInstanceId.make("antigravity-jev-test");
+      const threadId = ThreadId.make("thread-antigravity-jev");
+      const selfInvocation = yield* resolveSelfInvocation();
+
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation,
+        jevOperatorCommand: "/mock/jev-operator",
+        makeRuntime: (input) =>
+          makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner: realSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1" },
+            },
+          }).pipe(
+            Effect.provideService(SecureRandom.SecureRandom, crypto),
+            Effect.map((runtime): RuntimeService => ({
+              ...runtime,
+              cancel: Effect.sync(() => {
+                promptCancelled = true;
+              }).pipe(Effect.andThen(Deferred.succeed(releasePrompt, undefined)), Effect.asVoid),
+              setMode: (modeId) => runtime.setMode(modeId === "auto" ? "auto_edit" : modeId),
+              handleRequestPermission: (handler) =>
+                Effect.sync(() => {
+                  requestPermission = handler;
+                }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+              prompt: (_payload, promptOptions) =>
+                Effect.gen(function* () {
+                  if (promptOptions?.dispatched !== undefined) {
+                    yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  yield* Deferred.succeed(promptStarted, undefined);
+                  yield* Deferred.await(releasePrompt);
+                  return {
+                    stopReason: promptCancelled ? ("cancelled" as const) : ("end_turn" as const),
+                  };
+                }),
+            })),
+          ),
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, wrappedSpawner));
+
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "auto",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-jev"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* session.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const baseTurn = makeTurnInput({
+        threadId,
+        providerThread,
+        instanceId,
+        runtimePolicy,
+        modelSelection,
+        now: yield* DateTime.now,
+      });
+      yield* session.startTurn({
+        ...baseTurn,
+        message: {
+          ...baseTurn.message,
+          text: "Run unit tests in this repo",
+        },
+      });
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(promptStarted);
+
+        assert.isDefined(requestPermission);
+        // 1) Jev returns "allow" -> adapter immediately selects allow_once without prompting the user.
+        const allowResult = yield* requestPermission!(
+          {
+            sessionId: "mock-session-1",
+            toolCall: {
+              toolCallId: "call-allow",
+              title: "Run pytest",
+              kind: "execute",
+              rawInput: { CommandLine: "pytest -q" },
+            },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+          { requestId: "perm-jev-allow", method: "session/request_permission" },
+        );
+        assert.deepEqual(allowResult, { outcome: { outcome: "selected", optionId: "allow" } });
+        assert.lengthOf(capturedInputs, 1);
+        assert.equal(capturedInputs[0]?.lastUserInput, "Run unit tests in this repo");
+
+        // 2) Jev returns "ask" -> adapter opens a pending approval request for the user.
+        nextDisposition = "ask";
+        const askFiber = yield* requestPermission!(
+          {
+            sessionId: "mock-session-1",
+            toolCall: {
+              toolCallId: "call-ask",
+              title: "Run risky command",
+              kind: "execute",
+              rawInput: { CommandLine: "rsync -av --delete a/ b/" },
+            },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+          { requestId: "perm-jev-ask", method: "session/request_permission" },
+        ).pipe(Effect.forkScoped({ startImmediately: true }));
+
+        const askEvent = yield* Stream.fromQueue(events).pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          ),
+          Stream.runHead,
+        );
+        assert.isTrue(askEvent._tag === "Some");
+        if (askEvent._tag === "Some" && askEvent.value.type === "runtime_request.updated") {
+          assert.equal(askEvent.value.runtimeRequest.kind, "command");
+        }
+        yield* Fiber.interrupt(askFiber);
+      }).pipe(Effect.ensuring(Deferred.succeed(releasePrompt, undefined)));
+
+      yield* TestClock.adjust("5 seconds");
+      yield* Stream.fromQueue(events).pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });

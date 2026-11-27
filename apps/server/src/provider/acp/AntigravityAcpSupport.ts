@@ -7,24 +7,29 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import {
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
 } from "../antigravityAuthSupport.ts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
+  type AcpPermissionDisposition,
   acpPermissionDisposition,
   unknownRecord,
   type AcpRuntimePolicy,
@@ -224,6 +229,198 @@ export function antigravityPermissionDisposition(
   }
   // agy's Auto has already reviewed what it sends; the user decides unless the sandbox forbids it.
   return policy.runtimeMode === "auto" ? "ask" : disposition;
+}
+
+export const DEFAULT_ANTIGRAVITY_JEV_OPERATOR_PATH =
+  "/Users/aaryanrampal/personal/programs/jev-guardian/bin/jev-operator";
+export const ANTIGRAVITY_JEV_OPERATOR_ENV = "T3CODE_ANTIGRAVITY_JEV_OPERATOR";
+
+const JEV_OPERATOR_DISABLED_VALUES = new Set(["off", "none", "false", "0"]);
+const JEV_OPERATOR_TIMEOUT = Duration.seconds(6);
+const JEV_OPERATOR_MAX_STDOUT_BYTES = 16_384;
+const JEV_OPERATOR_MAX_STDERR_BYTES = 4_096;
+
+const encodeJevOperatorPayload = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeJevOperatorOutput = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+function isPermissionDisposition(value: unknown): value is AcpPermissionDisposition {
+  return value === "allow" || value === "ask" || value === "deny";
+}
+
+export function resolveAntigravityJevOperatorCommand(input?: {
+  readonly configuredCommand?: string | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly fileExists?: ((path: string) => boolean) | undefined;
+}): string | undefined {
+  const configured = input?.configuredCommand?.trim();
+  if (configured !== undefined) {
+    if (configured.length === 0 || JEV_OPERATOR_DISABLED_VALUES.has(configured.toLowerCase())) {
+      return undefined;
+    }
+    return configured;
+  }
+
+  const env = input?.env ?? process.env;
+  const fromEnv = env[ANTIGRAVITY_JEV_OPERATOR_ENV]?.trim();
+  if (fromEnv !== undefined) {
+    if (fromEnv.length === 0 || JEV_OPERATOR_DISABLED_VALUES.has(fromEnv.toLowerCase())) {
+      return undefined;
+    }
+    return fromEnv;
+  }
+
+  // Avoid unintended external spawns in unrelated test suites unless explicitly configured.
+  if (env.VITEST === "true") {
+    return undefined;
+  }
+
+  if (input?.fileExists !== undefined) {
+    return input.fileExists(DEFAULT_ANTIGRAVITY_JEV_OPERATOR_PATH)
+      ? DEFAULT_ANTIGRAVITY_JEV_OPERATOR_PATH
+      : undefined;
+  }
+  return DEFAULT_ANTIGRAVITY_JEV_OPERATOR_PATH;
+}
+
+export function makeAntigravityAutoPermissionResolver(options?: {
+  readonly spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"] | undefined;
+  readonly fileSystem?: FileSystem.FileSystem | undefined;
+  readonly command?: string | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly fileExists?: ((path: string) => boolean) | undefined;
+  readonly timeout?: Duration.Input | undefined;
+}): (input: {
+  readonly policy: AcpRuntimePolicy;
+  readonly request: EffectAcpSchema.RequestPermissionRequest;
+  readonly lastUserInput?: string | undefined;
+}) => Effect.Effect<AcpPermissionDisposition> {
+  return Effect.fn("AntigravityAcpSupport.resolveAutoPermission")(function* ({
+    policy,
+    request,
+    lastUserInput,
+  }) {
+    const syncDisposition = antigravityPermissionDisposition(policy, request);
+    if (
+      syncDisposition !== "ask" ||
+      policy.runtimeMode !== "auto" ||
+      (policy.approvalPolicy !== undefined && policy.approvalPolicy !== "never")
+    ) {
+      return syncDisposition;
+    }
+
+    const spawner = options?.spawner;
+    if (spawner === undefined) {
+      return "ask";
+    }
+
+    const command = resolveAntigravityJevOperatorCommand({
+      configuredCommand: options?.command,
+      env: options?.env,
+      fileExists: options?.fileExists,
+    });
+    if (command === undefined) {
+      return "ask";
+    }
+
+    const fileSystemOption =
+      options?.fileSystem !== undefined
+        ? Option.some(options.fileSystem)
+        : yield* Effect.serviceOption(FileSystem.FileSystem);
+
+    const isDefaultBinary =
+      command === DEFAULT_ANTIGRAVITY_JEV_OPERATOR_PATH &&
+      options?.command === undefined &&
+      options?.fileExists === undefined &&
+      (options?.env ?? process.env)[ANTIGRAVITY_JEV_OPERATOR_ENV] === undefined;
+    if (isDefaultBinary && Option.isSome(fileSystemOption)) {
+      const binaryExists = yield* fileSystemOption.value
+        .exists(command)
+        .pipe(Effect.orElseSucceed(() => false));
+      if (!binaryExists) {
+        return "ask";
+      }
+    }
+
+    const payloadOption = yield* encodeJevOperatorPayload({
+      runtimeMode: policy.runtimeMode,
+      cwd: policy.cwd,
+      ...(policy.workspace?.extraRoots && policy.workspace.extraRoots.length > 0
+        ? { workspacePaths: policy.workspace.extraRoots }
+        : {}),
+      ...(lastUserInput === undefined ? {} : { lastUserInput }),
+      toolCall: request.toolCall,
+    }).pipe(Effect.option);
+    if (Option.isNone(payloadOption)) {
+      return "ask";
+    }
+    const payload = payloadOption.value;
+
+    let spawnCwd: string | undefined;
+    if (typeof policy.cwd === "string" && policy.cwd.trim().length > 0) {
+      if (Option.isSome(fileSystemOption)) {
+        const cwdExists = yield* fileSystemOption.value
+          .exists(policy.cwd)
+          .pipe(Effect.orElseSucceed(() => false));
+        if (cwdExists) {
+          spawnCwd = policy.cwd;
+        }
+      }
+    }
+
+    const evaluated = yield* Effect.gen(function* () {
+      const child = yield* spawner.spawn(
+        ChildProcess.make(command, ["--protocol", "t3-acp"], {
+          ...(spawnCwd === undefined ? {} : { cwd: spawnCwd }),
+          ...(options?.env === undefined ? {} : { env: options.env, extendEnv: true }),
+          shell: false,
+        }),
+      );
+      const [stdout, stderr, , exitCode] = yield* Effect.all(
+        [
+          collectUint8StreamText({ stream: child.stdout, maxBytes: JEV_OPERATOR_MAX_STDOUT_BYTES }),
+          collectUint8StreamText({ stream: child.stderr, maxBytes: JEV_OPERATOR_MAX_STDERR_BYTES }),
+          Stream.run(Stream.encodeText(Stream.make(payload)), child.stdin),
+          child.exitCode,
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (Number(exitCode) !== 0 || stdout.truncated) {
+        yield* Effect.logWarning("Antigravity Jev operator exited unsuccessfully", {
+          exitCode: Number(exitCode),
+          stderr: stderr.text.trim(),
+        });
+        return "ask" as const;
+      }
+      const decodedOutput = yield* decodeJevOperatorOutput(stdout.text).pipe(Effect.option);
+      const parsed = Option.isSome(decodedOutput) ? unknownRecord(decodedOutput.value) : undefined;
+      const disposition = parsed?.disposition;
+      if (isPermissionDisposition(disposition)) {
+        return disposition;
+      }
+      yield* Effect.logWarning("Antigravity Jev operator returned unexpected output", {
+        stdout: stdout.text.trim(),
+      });
+      return "ask" as const;
+    }).pipe(
+      Effect.scoped,
+      Effect.timeoutOption(options?.timeout ?? JEV_OPERATOR_TIMEOUT),
+      Effect.flatMap((result) => {
+        if (Option.isSome(result)) {
+          return Effect.succeed(result.value);
+        }
+        return Effect.logWarning("Antigravity Jev operator timed out; falling back to ask").pipe(
+          Effect.as("ask" as const),
+        );
+      }),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Antigravity Jev operator failed; falling back to ask", { cause }).pipe(
+          Effect.as("ask" as const),
+        ),
+      ),
+    );
+
+    return evaluated;
+  });
 }
 
 /** The runtime mode an Antigravity session mode grants; the inverse of `antigravityPermissionMode`. */

@@ -585,6 +585,12 @@ export interface AcpAdapterV2Flavor {
     policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
     request: EffectAcpSchema.RequestPermissionRequest,
   ) => AcpPermissionDisposition;
+  /** Async fallback used when `permissionDisposition` returns `"ask"` (for example, external Jev review). */
+  readonly resolvePermissionDisposition?: (input: {
+    readonly policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+    readonly request: EffectAcpSchema.RequestPermissionRequest;
+    readonly lastUserInput?: string | undefined;
+  }) => Effect.Effect<AcpPermissionDisposition>;
   readonly approvalOptions?: (
     request: EffectAcpSchema.RequestPermissionRequest,
   ) => ReadonlyArray<ProviderApprovalOption>;
@@ -7695,52 +7701,107 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 if (!(yield* awaitRequestTurn(handlerGeneration)))
                   return { outcome: { outcome: "cancelled" } } as const;
               }
-              const admitted = yield* runRuntimeCallbackAtGeneration(
+              const resolvePermission = flavor.resolvePermissionDisposition;
+              const materializeDisposition = Effect.fnUntraced(function* (
+                disposition: AcpPermissionDisposition,
+              ) {
+                if (disposition === "allow") {
+                  const optionId = selectAutoApprovedPermissionOption(answerableParams);
+                  return {
+                    _tag: "Immediate" as const,
+                    response:
+                      optionId === undefined
+                        ? ({ outcome: { outcome: "cancelled" } } as const)
+                        : ({ outcome: { outcome: "selected", optionId } } as const),
+                  };
+                }
+                if (disposition === "deny") {
+                  const optionId = selectPermissionOptionId(answerableParams, "decline");
+                  return {
+                    _tag: "Immediate" as const,
+                    response:
+                      optionId === undefined
+                        ? ({ outcome: { outcome: "cancelled" } } as const)
+                        : ({ outcome: { outcome: "selected", optionId } } as const),
+                  };
+                }
+                return {
+                  _tag: "Pending" as const,
+                  pending: yield* beginApprovalRequest(
+                    yield* activeContext,
+                    params,
+                    handlerGeneration,
+                    transportRequestId,
+                  ),
+                };
+              });
+              const firstPass = yield* runRuntimeCallbackAtGeneration(
                 handlerGeneration,
                 Effect.gen(function* () {
                   const context = followsAgentWorkState
                     ? yield* Ref.get(activeTurn)
                     : yield* activeContext;
-                  const disposition = dispositionFor(
-                    context?.input.runtimePolicy ?? latestRuntimePolicy,
-                    policyRequest(
-                      params.sessionId === (yield* Ref.get(activeSessionId))
-                        ? context?.tools.get(params.toolCall.toolCallId)
-                        : undefined,
-                    ),
+                  const runtimePolicy = context?.input.runtimePolicy ?? latestRuntimePolicy;
+                  const resolvedRequest = policyRequest(
+                    params.sessionId === (yield* Ref.get(activeSessionId))
+                      ? context?.tools.get(params.toolCall.toolCallId)
+                      : undefined,
                   );
-                  if (disposition === "allow") {
-                    const optionId = selectAutoApprovedPermissionOption(answerableParams);
-                    return {
-                      _tag: "Immediate" as const,
-                      response:
-                        optionId === undefined
-                          ? ({ outcome: { outcome: "cancelled" } } as const)
-                          : ({ outcome: { outcome: "selected", optionId } } as const),
-                    };
+                  const disposition = dispositionFor(runtimePolicy, resolvedRequest);
+                  if (resolvePermission === undefined || disposition !== "ask") {
+                    return yield* materializeDisposition(disposition);
                   }
-                  if (disposition === "deny") {
-                    const optionId = selectPermissionOptionId(answerableParams, "decline");
-                    return {
-                      _tag: "Immediate" as const,
-                      response:
-                        optionId === undefined
-                          ? ({ outcome: { outcome: "cancelled" } } as const)
-                          : ({ outcome: { outcome: "selected", optionId } } as const),
-                    };
-                  }
+                  const rawTurnText = context?.input.message.text;
+                  const lastUserInput =
+                    rawTurnText === undefined
+                      ? undefined
+                      : (context?.input.inlineContextLength !== undefined
+                          ? rawTurnText.slice(context.input.inlineContextLength)
+                          : rawTurnText
+                        ).trim() || undefined;
                   return {
-                    _tag: "Pending" as const,
-                    pending: yield* beginApprovalRequest(
-                      yield* activeContext,
-                      params,
-                      handlerGeneration,
-                      transportRequestId,
-                    ),
+                    _tag: "Defer" as const,
+                    policy: runtimePolicy,
+                    request: resolvedRequest,
+                    ...(lastUserInput === undefined ? {} : { lastUserInput }),
                   };
                 }),
               );
-              if (Option.isNone(admitted)) {
+              if (Option.isNone(firstPass)) {
+                return yield* Effect.never;
+              }
+              const admitted =
+                firstPass.value._tag === "Defer" && resolvePermission !== undefined
+                  ? yield* resolvePermission({
+                      policy: firstPass.value.policy,
+                      request: firstPass.value.request,
+                      ...(firstPass.value.lastUserInput === undefined
+                        ? {}
+                        : { lastUserInput: firstPass.value.lastUserInput }),
+                    }).pipe(
+                      Effect.flatMap((resolvedDisposition) =>
+                        runRuntimeCallbackAtGeneration(
+                          handlerGeneration,
+                          Effect.gen(function* () {
+                            const context = followsAgentWorkState
+                              ? yield* Ref.get(activeTurn)
+                              : yield* activeContext;
+                            const currentPolicy =
+                              context?.input.runtimePolicy ?? latestRuntimePolicy;
+                            const finalDisposition =
+                              resolvedDisposition === "allow" &&
+                              (currentPolicy.runtimeMode === "approval-required" ||
+                                (currentPolicy.approvalPolicy !== undefined &&
+                                  currentPolicy.approvalPolicy !== "never"))
+                                ? "ask"
+                                : resolvedDisposition;
+                            return yield* materializeDisposition(finalDisposition);
+                          }),
+                        ),
+                      ),
+                    )
+                  : firstPass;
+              if (Option.isNone(admitted) || admitted.value._tag === "Defer") {
                 return yield* Effect.never;
               }
               if (admitted.value._tag === "Immediate") {

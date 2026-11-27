@@ -11,8 +11,10 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -27,6 +29,7 @@ import {
   antigravitySteersWithPrompt,
   applyAntigravityAcpModelSelection,
   buildAntigravityPrompt,
+  makeAntigravityAutoPermissionResolver,
   type AntigravityAcpRuntimeInput,
 } from "../../provider/acp/AntigravityAcpSupport.ts";
 import {
@@ -108,6 +111,10 @@ export interface AntigravityAdapterV2Options {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  /** Process environment passed to the external Jev auto-mode operator, if enabled. */
+  readonly processEnvironment?: NodeJS.ProcessEnv;
+  /** Optional override path for `jev-operator` (`T3CODE_ANTIGRAVITY_JEV_OPERATOR` otherwise). */
+  readonly jevOperatorCommand?: string;
 }
 
 /**
@@ -145,6 +152,7 @@ interface AntigravityFlavorServices {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly host: ProviderHost.ProviderHost["Service"];
+  readonly spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"] | undefined;
 }
 
 export function makeAntigravityAcpAdapterFlavor(
@@ -291,6 +299,12 @@ export function makeAntigravityAcpAdapterFlavor(
         }),
     },
     permissionDisposition: antigravityPermissionDisposition,
+    resolvePermissionDisposition: makeAntigravityAutoPermissionResolver({
+      fileSystem: options.fileSystem,
+      ...(options.spawner === undefined ? {} : { spawner: options.spawner }),
+      ...(options.jevOperatorCommand === undefined ? {} : { command: options.jevOperatorCommand }),
+      ...(options.processEnvironment === undefined ? {} : { env: options.processEnvironment }),
+    }),
     approvalOptions: antigravityApprovalOptions,
     extractPermissionQuestion: (request) => {
       const question = extractAntigravityUserInputQuestion(request);
@@ -338,6 +352,9 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
+    spawner: Option.getOrUndefined(
+      yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner),
+    ),
   };
   return yield* makeAcpAdapterV2({
     instanceId: options.instanceId,
