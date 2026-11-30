@@ -109,6 +109,15 @@ const agentList = (directory: string) => ({
   ],
 });
 
+const jevAutoRules = (name: string) => [
+  { action: "t3_jev_review", resource: "*", effect: "ask" },
+  { action: "shell", resource: "*", effect: "ask" },
+  { action: "edit", resource: "*", effect: "ask" },
+  { action: "external_directory", resource: "*", effect: "ask" },
+  ...BUILD_PATHS,
+  ...mcpRules(name),
+];
+
 const autoEditRules = (name: string) => [
   { action: "shell", resource: "*", effect: "ask" },
   { action: "edit", resource: "*", effect: "allow" },
@@ -373,6 +382,12 @@ describe("OpenCode 2 through the orchestrator", () => {
           reply("session.get", sessionInfo(cwd, t3Rules(name), name)),
           out("agent.list", "<any>"),
           reply("agent.list", agentList(cwd)),
+          out("session.update", { sessionID: SESSION, permissions: jevAutoRules(name) }),
+          reply("session.update", null),
+          ...answeredPrompt("AUTO"),
+
+          out("session.get", { sessionID: SESSION }),
+          reply("session.get", sessionInfo(cwd, jevAutoRules(name), name)),
           out("session.update", { sessionID: SESSION, permissions: autoEditRules(name) }),
           reply("session.update", null),
           ...answeredPrompt("SECOND"),
@@ -386,6 +401,8 @@ describe("OpenCode 2 through the orchestrator", () => {
         commands: [
           thread.create,
           thread.message("first"),
+          setMode("jev-auto", "auto"),
+          thread.message("jev auto"),
           setMode("auto-edit", "auto-accept-edits"),
           thread.message("second"),
           setMode("full", "full-access"),
@@ -394,7 +411,7 @@ describe("OpenCode 2 through the orchestrator", () => {
       });
       assert.deepEqual(
         projection.runs.map((run) => run.status),
-        ["completed", "completed", "completed"],
+        ["completed", "completed", "completed", "completed"],
       );
       assert.lengthOf(projection.providerThreads, 1);
     }),

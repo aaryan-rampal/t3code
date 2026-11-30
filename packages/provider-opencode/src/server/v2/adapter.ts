@@ -461,6 +461,7 @@ const sessionRules = (
   ...(policy.runtimeMode === "full-access"
     ? [rule("*", "allow")]
     : [
+        ...(policy.runtimeMode === "auto" ? [rule("t3_jev_review", "ask")] : []),
         rule("shell", "ask"),
         rule("edit", policy.runtimeMode === "auto-accept-edits" ? "allow" : "ask"),
         rule("external_directory", "ask"),

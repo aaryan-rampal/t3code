@@ -62,10 +62,23 @@ session.
 
 ## Approvals
 
-OpenCode follows the shared [permission modes](./permission-modes.md). **Auto** has
-the same rules as **Supervised** because OpenCode has no AI approval reviewer.
-Environment files such as `.env` and `.env.local` need approval in restricted
-modes even though normal file reads do not; `.env.example` is allowed.
+OpenCode follows the shared [permission modes](./permission-modes.md). By
+default, **Auto** has the same rules as **Supervised**. Environment files such as
+`.env` and `.env.local` need approval in restricted modes even though normal
+file reads do not. OpenCode allows `.env.example`.
+
+On OpenCode 2.4.2, you can load the optional Jev reviewer from
+the `packages/provider-opencode/src/server/v2/jev-auto` directory on the machine
+running OpenCode. Add the directory's absolute file URL to the OpenCode `plugins` list.
+Set `T3CODE_OPENCODE_JEV_OPERATOR` in the OpenCode server environment if
+`jev-operator` is installed outside `~/personal/programs/jev-guardian/bin/`.
+Use one Jev plugin in this OpenCode configuration to avoid duplicate reviews.
+
+In Auto, the plugin reviews tool calls before execution. Jev receives tool names,
+known file paths, and session metadata. Shell text is checked by the local
+operator's deterministic rules. If a review needs a human decision, OpenCode
+sends an approval request to T3 Code. Configured denies and external-directory
+permission checks still apply.
 
 **Allow for workspace** applies to matching requests in other OpenCode sessions
 using the same workspace. It is broader than the current thread, especially on a
